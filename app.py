@@ -9,6 +9,10 @@ import streamlit as st
 from google import genai
 
 
+# 使用するGeminiモデルの既定値（Secretsの GEMINI_MODEL で上書き可能）
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
+
+
 # 画面の基本設定（必ずスクリプトの最初に記述する）
 st.set_page_config(
     page_title="Keepメモ＆AI文字起こし（Obsidian連携）",
@@ -53,7 +57,7 @@ def sanitize_filename(name: str, default: str = "note") -> str:
 
 
 # ==========================================
-# 2. サイドバー（機能切り替え・APIキー・ログアウト）
+# 2. サイドバー（機能切り替え・APIキー・モデル・ログアウト）
 # ==========================================
 with st.sidebar:
     st.header("🧭 機能切り替え")
@@ -69,6 +73,9 @@ with st.sidebar:
         st.success("APIキーはSecretsから読み込み済みです")
     else:
         api_key = st.text_input("Gemini APIキーを入力", type="password").strip()
+
+    model_name = str(st.secrets.get("GEMINI_MODEL", DEFAULT_MODEL)).strip() or DEFAULT_MODEL
+    st.caption(f"使用モデル: {model_name}")
 
     if st.secrets.get("APP_PASSWORD", ""):
         st.divider()
@@ -112,6 +119,8 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
 
             with st.spinner("音声をアップロードしてAIが解析中...（数分かかる場合があります）"):
                 tmp_path = None
+                audio_file = None
+                client = None
                 try:
                     suffix = os.path.splitext(uploaded_file.name)[1]
                     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
@@ -143,14 +152,9 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
                         """
 
                     response = client.models.generate_content(
-                        model="gemini-2.5-flash",
+                        model=model_name,
                         contents=[audio_file, prompt],
                     )
-
-                    # プライバシー保護のため、APIサーバー上と一時ファイルを即削除
-                    client.files.delete(name=audio_file.name)
-                    os.remove(tmp_path)
-                    tmp_path = None
 
                     today_str = datetime.date.today().strftime("%Y-%m-%d")
                     default_title = f"{today_str}_{'議事録' if '議事録形式' in mode else '文字起こし'}"
@@ -170,6 +174,13 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
                     st.error(f"エラーが発生しました: {e}")
                     st.code(traceback.format_exc())
                 finally:
+                    # プライバシー保護のため、成功・失敗に関わらず
+                    # APIサーバー上のファイルと一時ファイルを必ず削除する
+                    if client is not None and audio_file is not None:
+                        try:
+                            client.files.delete(name=audio_file.name)
+                        except Exception:
+                            pass
                     if tmp_path and os.path.exists(tmp_path):
                         os.remove(tmp_path)
 
