@@ -134,9 +134,9 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
                 tmp_path = None
                 try:
                      suffix = os.path.splitext(uploaded_file.name)[1]
-                        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-                        tmp.write(uploaded_file.getvalue())
-                        tmp_path = tmp.name
+                     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                         tmp.write(uploaded_file.getvalue())
+                         tmp_path = tmp.name
 
 
                     client = genai.Client(api_key=api_key)
