@@ -1,0 +1,273 @@
+import datetime
+import hmac
+import os
+import re
+import tempfile
+import traceback
+
+import streamlit as st
+from google import genai
+
+
+# 画面の基本設定（必ずスクリプトの最初に記述する）
+st.set_page_config(
+    page_title="Keepメモ＆AI文字起こし（Obsidian連携）",
+    page_icon="📝",
+    layout="wide",
+)
+
+
+# ==========================================
+# 1. パスワード認証ブロック
+# ==========================================
+def check_password():
+    """SecretsにAPP_PASSWORDが設定されている場合のみログイン画面を表示する"""
+    target_password = st.secrets.get("APP_PASSWORD", "")
+    if not target_password:
+        return True
+
+    if st.session_state.get("password_correct", False):
+        return True
+
+    st.title("🔒 ログイン")
+    st.caption("このアプリを利用するにはパスワードを入力してください。")
+    pwd = st.text_input("パスワード", type="password")
+
+    if st.button("ログイン", type="primary"):
+        if hmac.compare_digest(pwd, target_password):
+            st.session_state["password_correct"] = True
+            st.rerun()
+        else:
+            st.error("パスワードが違います。")
+    return False
+
+
+if not check_password():
+    st.stop()
+
+
+def sanitize_filename(name: str, default: str = "note") -> str:
+    """ファイル名に使えない文字を除去する"""
+    cleaned = re.sub(r'[\\/:*?"<>|]+', "_", name).strip()
+    return cleaned if cleaned else default
+
+
+# ==========================================
+# 2. サイドバー（機能切り替え・APIキー・ログアウト）
+# ==========================================
+with st.sidebar:
+    st.header("🧭 機能切り替え")
+    app_mode = st.selectbox(
+        "使用する機能を選択",
+        ["🎙️ AI音声文字起こし＆議事録", "📝 Keep風 ToDoメモ"],
+    )
+
+    st.divider()
+    st.header("⚙️ 設定")
+    api_key = st.secrets.get("GEMINI_API_KEY", "")
+    if api_key:
+        st.success("APIキーはSecretsから読み込み済みです")
+    else:
+        api_key = st.text_input("Gemini APIキーを入力", type="password")
+
+    if st.secrets.get("APP_PASSWORD", ""):
+        st.divider()
+        if st.button("ログアウト"):
+            st.session_state["password_correct"] = False
+            st.rerun()
+
+
+# ==========================================
+# 3. 機能A：AI音声文字起こし＆議事録（Obsidian用 .md 出力）
+# ==========================================
+if app_mode == "🎙️ AI音声文字起こし＆議事録":
+    st.title("🎙️ AI音声文字起こし＆議事録作成")
+    st.caption("音声ファイルをアップロードすると、Gemini APIが解析し、Obsidian用のMarkdown（.md）で保存できます。")
+
+    note_title = st.text_input(
+        "保存時のノートタイトル（省略時は自動命名）",
+        placeholder="例：定例ミーティング議事録",
+    )
+
+    mode = st.radio(
+        "作成する形式を選択してください：",
+        [
+            "議事録形式（要約・決定事項・ネクストアクション）",
+            "発言全文の文字起こし（句読点・誤字修正）",
+        ],
+    )
+
+    uploaded_file = st.file_uploader(
+        "音声ファイルを選択（mp3 / m4a / wav / mp4 など）",
+        type=["mp3", "m4a", "wav", "mp4", "ogg", "webm"],
+    )
+
+    if uploaded_file is not None:
+        st.audio(uploaded_file)
+
+        if st.button("🚀 文字起こし・作成を実行", type="primary"):
+            if not api_key:
+                st.error("左側のサイドバー（またはSecrets）にGemini APIキーを設定してください。")
+                st.stop()
+
+            with st.spinner("音声をアップロードしてAIが解析中...（数分かかる場合があります）"):
+                tmp_path = None
+                try:
+                    suffix = os.path.splitext(uploaded_file.name)[1]
+                    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                        tmp.write(uploaded_file.getvalue())
+                        tmp_path = tmp.name
+
+                    client = genai.Client(api_key=api_key)
+                    audio_file = client.files.upload(file=tmp_path)
+
+                    if "議事録形式" in mode:
+                        prompt = """
+                        この音声データの内容を聞き取り、ビジネス用の議事録にまとめてください。
+                        【ルール】
+                        ・事実関係や発言の意図を変えず、推測で内容を創作しないこと。
+                        ・句読点や改行を整え、読みやすい日本語にすること。
+                        【出力フォーマット】
+                        ## 1. 会議の概要・結論（3〜5行）
+                        ## 2. 決定事項（箇条書き）
+                        ## 3. ネクストアクション（担当者・内容・期限）
+                        ## 4. 主な議論の詳細（トピック別に見出しをつけて整理）
+                        """
+                    else:
+                        prompt = """
+                        この音声データの発言内容を、省略せずにすべて文字起こししてください。
+                        【ルール】
+                        ・「えーと」「あのー」などのフィラー（つなぎ言葉）は削除すること。
+                        ・適切な句読点（「、」「。」）と改行を補うこと。
+                        ・話者が切り替わるタイミングがわかる場合は改行して区別すること。
+                        """
+
+                    response = client.models.generate_content(
+                        model="gemini-2.5-flash",
+                        contents=[audio_file, prompt],
+                    )
+
+                    # プライバシー保護のため、APIサーバー上と一時ファイルを即削除
+                    client.files.delete(name=audio_file.name)
+                    os.remove(tmp_path)
+                    tmp_path = None
+
+                    today_str = datetime.date.today().strftime("%Y-%m-%d")
+                    default_title = f"{today_str}_{'議事録' if '議事録形式' in mode else '文字起こし'}"
+                    final_title = note_title.strip() if note_title.strip() else default_title
+
+                    md_content = (
+                        f"# {final_title}\n\n"
+                        f"- 作成日: {today_str}\n"
+                        f"- 元ファイル: {uploaded_file.name}\n\n"
+                        f"---\n\n{response.text}\n"
+                    )
+                    st.session_state["transcript_result"] = md_content
+                    st.session_state["transcript_filename"] = f"{sanitize_filename(final_title)}.md"
+                    st.success("完了しました！")
+
+                except Exception as e:
+                    st.error(f"エラーが発生しました: {e}")
+                    st.code(traceback.format_exc())
+                finally:
+                    if tmp_path and os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+
+    if st.session_state.get("transcript_result"):
+        st.divider()
+        st.markdown(st.session_state["transcript_result"])
+        st.download_button(
+            label="📥 Obsidian用ファイル（.md）でダウンロード",
+            data=st.session_state["transcript_result"],
+            file_name=st.session_state.get("transcript_filename", "minutes.md"),
+            mime="text/markdown",
+        )
+
+
+# ==========================================
+# 4. 機能B：Keep風 ToDoメモ（Obsidian用 .md 出力）
+# ==========================================
+else:
+    st.title("📝 Keep風 ToDoメモ")
+    st.caption("メモやToDoをカード形式で整理し、Obsidian用のMarkdown（.md）としてダウンロードできます。（※ブラウザを閉じるとリセットされるため、必要なメモは .md で保存してください）")
+
+    if "keep_cards" not in st.session_state:
+        st.session_state["keep_cards"] = []
+
+    with st.container(border=True):
+        memo_title = st.text_input("タイトル", placeholder="例：買い物リスト / アイデアメモ")
+        memo_items = st.text_area(
+            "タスク・メモ（1行につき1つのチェックボックスになります）",
+            height=120,
+            placeholder="牛乳を買う\n資料のレビューを依頼する\nObsidianに保存する",
+        )
+        memo_tags = st.text_input("タグ（任意・半角スペース区切り）", placeholder="例：todo 仕事")
+
+        if st.button("➕ カードを追加", type="primary"):
+            lines = [line.strip() for line in memo_items.splitlines() if line.strip()]
+            if not lines:
+                st.warning("タスク・メモを1行以上入力してください。")
+            else:
+                card_title = memo_title.strip() if memo_title.strip() else "無題のメモ"
+                st.session_state["keep_cards"].append(
+                    {
+                        "id": int(datetime.datetime.now().timestamp() * 1000),
+                        "title": card_title,
+                        "tags": memo_tags.strip(),
+                        "todos": [{"text": line, "done": False} for line in lines],
+                    }
+                )
+                st.rerun()
+
+    cards = st.session_state["keep_cards"]
+    if not cards:
+        st.info("まだカードがありません。上の入力欄からメモを追加してください。")
+    else:
+        cols = st.columns(3)
+        for idx, card in enumerate(cards):
+            with cols[idx % 3]:
+                with st.container(border=True):
+                    st.subheader(f"📌 {card['title']}")
+                    if card["tags"]:
+                        st.caption(f"🏷️ {card['tags']}")
+
+                    for t_idx, todo in enumerate(card["todos"]):
+                        checked = st.checkbox(
+                            todo["text"],
+                            value=todo["done"],
+                            key=f"todo_{card['id']}_{t_idx}",
+                        )
+                        card["todos"][t_idx]["done"] = checked
+
+                    # Obsidian用 Markdown (.md) 生成
+                    today_str = datetime.date.today().strftime("%Y-%m-%d")
+                    md_lines = []
+                    if card["tags"]:
+                        tag_list = " ".join(
+                            t if t.startswith("#") else f"#{t}" for t in card["tags"].split()
+                        )
+                        md_lines.append(tag_list)
+                        md_lines.append("")
+                    md_lines.append(f"# {card['title']}")
+                    md_lines.append(f"- 作成日: {today_str}")
+                    md_lines.append("")
+                    for todo in card["todos"]:
+                        mark = "x" if todo["done"] else " "
+                        md_lines.append(f"- [{mark}] {todo['text']}")
+                    md_text = "\n".join(md_lines) + "\n"
+
+                    c1, c2 = st.columns(2)
+                    with c1:
+                        st.download_button(
+                            label="📥 .md 保存",
+                            data=md_text,
+                            file_name=f"{sanitize_filename(card['title'])}.md",
+                            mime="text/markdown",
+                            key=f"dl_{card['id']}",
+                        )
+                    with c2:
+                        if st.button("🗑️ 削除", key=f"del_{card['id']}"):
+                            st.session_state["keep_cards"] = [
+                                c for c in cards if c["id"] != card["id"]
+                            ]
+                            st.rerun()
