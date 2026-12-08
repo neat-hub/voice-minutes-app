@@ -4,6 +4,7 @@ import os
 import re
 import tempfile
 import traceback
+from zoneinfo import ZoneInfo
 
 import streamlit as st
 from google import genai
@@ -11,6 +12,14 @@ from google import genai
 
 # 使用するGeminiモデルの既定値（Secretsの GEMINI_MODEL で上書き可能）
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
+
+# サーバーはUTC（日本時間より9時間遅れ）で動くため、日付は日本時間で取得する
+JST = ZoneInfo("Asia/Tokyo")
+
+
+def today_jst() -> str:
+    """日本時間の今日の日付（YYYY-MM-DD）を返す"""
+    return datetime.datetime.now(JST).strftime("%Y-%m-%d")
 
 
 # 画面の基本設定（必ずスクリプトの最初に記述する）
@@ -156,7 +165,7 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
                         contents=[audio_file, prompt],
                     )
 
-                    today_str = datetime.date.today().strftime("%Y-%m-%d")
+                    today_str = today_jst()
                     default_title = f"{today_str}_{'議事録' if '議事録形式' in mode else '文字起こし'}"
                     final_title = note_title.strip() if note_title.strip() else default_title
 
@@ -251,7 +260,7 @@ else:
                         card["todos"][t_idx]["done"] = checked
 
                     # Obsidian用 Markdown (.md) 生成
-                    today_str = datetime.date.today().strftime("%Y-%m-%d")
+                    today_str = today_jst()
                     md_lines = []
                     if card["tags"]:
                         tag_list = " ".join(
