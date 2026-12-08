@@ -4,6 +4,7 @@ import os
 import re
 import tempfile
 import streamlit as st
+import traceback
 from google import genai
 
 
@@ -189,6 +190,7 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
 
                 except Exception as e:
                     st.error(f"エラーが発生しました: {e}")
+st.code(traceback.format_exc())  #
                 finally:
                     if tmp_path and os.path.exists(tmp_path):
                         os.remove(tmp_path)
