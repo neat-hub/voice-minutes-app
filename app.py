@@ -133,8 +133,8 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
             with st.spinner("音声をアップロードしてAIが解析中...（数分かかる場合があります）"):
                 tmp_path = None
                 try:
-                    suffix = os.path.splitext(uploaded_file.name)[4]
-                    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                     suffix = os.path.splitext(uploaded_file.name)[1]
+                        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
                         tmp.write(uploaded_file.getvalue())
                         tmp_path = tmp.name
 
@@ -190,7 +190,7 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
 
                 except Exception as e:
                     st.error(f"エラーが発生しました: {e}")
-st.code(traceback.format_exc())  #
+                    st.code(traceback.format_exc())
                 finally:
                     if tmp_path and os.path.exists(tmp_path):
                         os.remove(tmp_path)
