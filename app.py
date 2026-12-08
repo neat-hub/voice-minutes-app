@@ -64,11 +64,11 @@ with st.sidebar:
 
     st.divider()
     st.header("⚙️ 設定")
-    api_key = st.secrets.get("GEMINI_API_KEY", "")
+    api_key = str(st.secrets.get("GEMINI_API_KEY", "")).strip()
     if api_key:
         st.success("APIキーはSecretsから読み込み済みです")
     else:
-        api_key = st.text_input("Gemini APIキーを入力", type="password")
+        api_key = st.text_input("Gemini APIキーを入力", type="password").strip()
 
     if st.secrets.get("APP_PASSWORD", ""):
         st.divider()
