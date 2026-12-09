@@ -1,6 +1,7 @@
 import datetime
 import hmac
 import io
+import json
 import os
 import re
 import tempfile
@@ -10,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 import streamlit as st
 from google import genai
+from google.genai import types
 
 
 # 使用するGeminiモデルの既定値（Secretsの GEMINI_MODEL で上書き可能）
@@ -99,6 +101,62 @@ def wav_info(data: bytes):
         return None, size_mb
 
 
+def generate_metadata(client, model, text: str):
+    """文字起こし結果から、タイトル・タグ・キーワードをAIに考えてもらう。失敗しても None を返すだけ"""
+    meta_prompt = f"""
+    以下は会議や音声メモの内容です。Obsidianでの検索に役立つ情報をJSONだけで返してください。
+    【ルール】
+    ・title：内容を表す短いタイトル（25文字以内）。日付は含めない。
+    ・tags：タグ候補を3〜5個。日本語の短い名詞で、スペース・記号・#は使わない。
+    ・keywords：重要な固有名詞や用語を3〜5個。
+    ・内容にないことは創作しない。
+    【出力形式】
+    {{"title": "...", "tags": ["...", "..."], "keywords": ["...", "..."]}}
+
+    【内容】
+    {text[:30000]}
+    """
+    try:
+        res = client.models.generate_content(
+            model=model,
+            contents=meta_prompt,
+            config=types.GenerateContentConfig(response_mime_type="application/json"),
+        )
+        data = json.loads(res.text)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def clean_tag(tag) -> str:
+    """Obsidianで使えるタグ文字（文字・数字・_ - /）だけを残す"""
+    return re.sub(r"[^\w\-/]", "", str(tag).replace(" ", "").replace("\u3000", ""))
+
+
+def clean_list(items, limit: int = 5, tag: bool = False):
+    """重複・空要素を除いて最大 limit 個のリストにする"""
+    out = []
+    for item in items or []:
+        value = clean_tag(item) if tag else str(item).strip()
+        value = value.replace("[", "").replace("]", "").replace('"', "")
+        if value and value not in out:
+            out.append(value)
+    return out[:limit]
+
+
+def with_date_prefix(title: str, date_str: str) -> str:
+    """タイトルの先頭に必ず日付（YYYY-MM-DD）を付ける。すでに日付があれば重ねない"""
+    title = title.strip()
+    if re.match(r"^\d{4}-\d{2}-\d{2}", title):
+        return title
+    return f"{date_str}_{title}" if title else date_str
+
+
+def yaml_quote(value: str) -> str:
+    """YAMLの文字列として安全に囲む"""
+    return '"' + str(value).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
 def sanitize_filename(name: str, default: str = "note") -> str:
     """ファイル名に使えない文字を除去する"""
     cleaned = re.sub(r'[\\/:*?"<>|]+', "_", name).strip()
@@ -141,8 +199,12 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
     st.caption("音声ファイルをアップロードすると、Gemini APIが解析し、Obsidian用のMarkdown（.md）で保存できます。")
 
     note_title = st.text_input(
-        "保存時のノートタイトル（省略時は自動命名）",
+        "保存時のノートタイトル（省略時はAIが自動命名。先頭に日付が自動で付きます）",
         placeholder="例：定例ミーティング議事録",
+    )
+    use_ai_meta = st.checkbox(
+        "🏷️ AIでタイトル・タグ・キーワードを自動生成する（Obsidianでの検索用）",
+        value=True,
     )
 
     mode = st.radio(
@@ -248,16 +310,43 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
                     )
 
                     today_str = today_jst()
-                    default_title = f"{today_str}_{'議事録' if '議事録形式' in mode else '文字起こし'}"
-                    final_title = note_title.strip() if note_title.strip() else default_title
+                    kind = "議事録" if "議事録形式" in mode else "文字起こし"
+                    body_text = response.text
 
-                    md_content = (
-                        f"# {final_title}\n\n"
-                        f"- 作成日: {today_str}\n"
-                        f"- 元ファイル: {audio_name}\n\n"
-                        f"---\n\n{response.text}\n"
-                    )
-                    st.session_state["transcript_result"] = md_content
+                    # AIによるタイトル・タグ・キーワード生成（失敗しても本文は保存される）
+                    meta = generate_metadata(client, model_name, body_text) if use_ai_meta else None
+                    meta = meta or {}
+                    if use_ai_meta and not meta:
+                        st.warning("タイトル・タグの自動生成に失敗したため、既定の内容で保存します。")
+
+                    # タイトル：手入力 > AI生成 > 既定名 の順に採用し、必ず先頭に日付を付ける
+                    base_title = note_title.strip() or str(meta.get("title", "")).strip() or kind
+                    final_title = with_date_prefix(base_title, today_str)
+
+                    tags = clean_list([kind, "音声メモ"] + list(meta.get("tags", []) or []), limit=7, tag=True)
+                    keywords = clean_list(meta.get("keywords", []), limit=5)
+
+                    # Obsidianのプロパティ（YAML）
+                    front_lines = [
+                        "---",
+                        f"title: {yaml_quote(final_title)}",
+                        f"date: {today_str}",
+                        f"tags: [{', '.join(tags)}]",
+                        f"source: {yaml_quote(audio_name)}",
+                    ]
+                    if keywords:
+                        front_lines.append("keywords: [" + ", ".join(yaml_quote(f"[[{k}]]") for k in keywords) + "]")
+                    front_lines.append("---")
+                    frontmatter = "\n".join(front_lines)
+
+                    body_md = f"# {final_title}\n\n- 作成日: {today_str}\n- 元ファイル: {audio_name}\n"
+                    if keywords:
+                        body_md += "- 関連キーワード: " + " ".join(f"[[{k}]]" for k in keywords) + "\n"
+                    body_md += f"\n---\n\n{body_text}\n"
+
+                    st.session_state["transcript_result"] = frontmatter + "\n\n" + body_md
+                    st.session_state["transcript_preview"] = body_md
+                    st.session_state["transcript_frontmatter"] = frontmatter
                     st.session_state["transcript_filename"] = f"{sanitize_filename(final_title)}.md"
                     st.success("完了しました！")
 
@@ -277,7 +366,9 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
 
     if st.session_state.get("transcript_result"):
         st.divider()
-        st.markdown(st.session_state["transcript_result"])
+        with st.expander("🏷️ Obsidianプロパティ（タイトル・タグ・キーワード）", expanded=True):
+            st.code(st.session_state.get("transcript_frontmatter", ""), language="yaml")
+        st.markdown(st.session_state.get("transcript_preview", st.session_state["transcript_result"]))
         st.download_button(
             label="📥 Obsidian用ファイル（.md）でダウンロード",
             data=st.session_state["transcript_result"],
