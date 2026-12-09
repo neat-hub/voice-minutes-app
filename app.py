@@ -32,6 +32,34 @@ st.set_page_config(
 )
 
 
+# 見た目の調整（文字サイズ・録音ボタンの大きさ）
+# 数値を変えるだけで調整できます（rem=文字の大きさ、px=ボタンの大きさ）
+st.markdown(
+    """
+    <style>
+    /* ページ見出し（タイトル） */
+    .stApp h1 { font-size: 1.7rem !important; }
+    /* 書き出した議事録・文字起こし内の見出し */
+    [data-testid="stMarkdownContainer"] h1 { font-size: 1.4rem !important; }
+    [data-testid="stMarkdownContainer"] h2 { font-size: 1.2rem !important; }
+    [data-testid="stMarkdownContainer"] h3 { font-size: 1.05rem !important; }
+    /* 録音（マイク・停止）ボタンを大きくする */
+    .st-key-rec_input button,
+    [data-testid="stAudioInput"] button {
+        min-width: 64px !important;
+        min-height: 64px !important;
+    }
+    .st-key-rec_input button svg,
+    [data-testid="stAudioInput"] button svg {
+        width: 36px !important;
+        height: 36px !important;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+
 # ==========================================
 # 1. パスワード認証ブロック
 # ==========================================
@@ -155,7 +183,7 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
                 "requirements.txt に「streamlit>=1.40」を追加して再起動してください。"
             )
         else:
-            recorded = st.audio_input("🎤 録音（WAV形式・16kHz）")
+            recorded = st.audio_input("🎤 録音（WAV形式・16kHz）", key="rec_input")
             if recorded is not None:
                 audio_bytes = recorded.getvalue()
                 stamp = datetime.datetime.now(JST).strftime("%Y%m%d_%H%M%S")
