@@ -1,9 +1,11 @@
 import datetime
 import hmac
+import io
 import os
 import re
 import tempfile
 import traceback
+import wave
 from zoneinfo import ZoneInfo
 
 import streamlit as st
@@ -57,6 +59,16 @@ def check_password():
 
 if not check_password():
     st.stop()
+
+
+def wav_info(data: bytes):
+    """WAVデータの録音時間（秒）とサイズ（MB）を返す。失敗時は (None, サイズ)"""
+    size_mb = len(data) / 1024 / 1024
+    try:
+        with wave.open(io.BytesIO(data), "rb") as w:
+            return w.getnframes() / float(w.getframerate()), size_mb
+    except Exception:
+        return None, size_mb
 
 
 def sanitize_filename(name: str, default: str = "note") -> str:
@@ -113,14 +125,56 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
         ],
     )
 
-    uploaded_file = st.file_uploader(
-        "音声ファイルを選択（mp3 / m4a / wav / mp4 など）",
-        type=["mp3", "m4a", "wav", "mp4", "ogg", "webm"],
+    input_method = st.radio(
+        "音声の入力方法を選択してください：",
+        ["📁 ファイルをアップロード", "🎤 ブラウザで録音"],
+        horizontal=True,
     )
 
-    if uploaded_file is not None:
-        st.audio(uploaded_file)
+    audio_bytes = None  # 文字起こし対象の音声データ
+    audio_name = None  # 元ファイル名（録音の場合は自動命名）
 
+    if input_method == "📁 ファイルをアップロード":
+        uploaded_file = st.file_uploader(
+            "音声ファイルを選択（mp3 / m4a / wav / mp4 など）",
+            type=["mp3", "m4a", "wav", "mp4", "ogg", "webm"],
+        )
+        if uploaded_file is not None:
+            audio_bytes = uploaded_file.getvalue()
+            audio_name = uploaded_file.name
+            st.audio(audio_bytes)
+    else:
+        st.info(
+            "🎤 下のマイクボタンを押すと録音が始まり、もう一度押すと停止します。"
+            "初回はブラウザのマイク使用許可が必要です。"
+            "録音中は画面を閉じたりスリープさせたりしないでください。"
+        )
+        if not hasattr(st, "audio_input"):
+            st.error(
+                "お使いのStreamlitのバージョンが古く、録音機能を使えません。"
+                "requirements.txt に「streamlit>=1.40」を追加して再起動してください。"
+            )
+        else:
+            recorded = st.audio_input("🎤 録音（WAV形式・16kHz）")
+            if recorded is not None:
+                audio_bytes = recorded.getvalue()
+                stamp = datetime.datetime.now(JST).strftime("%Y%m%d_%H%M%S")
+                audio_name = f"recording_{stamp}.wav"
+
+                duration, size_mb = wav_info(audio_bytes)
+                if duration is not None:
+                    st.caption(f"録音時間: {int(duration // 60)}分{int(duration % 60)}秒 / サイズ: {size_mb:.1f} MB")
+                else:
+                    st.caption(f"サイズ: {size_mb:.1f} MB")
+
+                st.download_button(
+                    label="💾 録音データ（.wav）を保存",
+                    data=audio_bytes,
+                    file_name=audio_name,
+                    mime="audio/wav",
+                )
+
+    if audio_bytes is not None:
         if st.button("🚀 文字起こし・作成を実行", type="primary"):
             if not api_key:
                 st.error("左側のサイドバー（またはSecrets）にGemini APIキーを設定してください。")
@@ -131,9 +185,9 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
                 audio_file = None
                 client = None
                 try:
-                    suffix = os.path.splitext(uploaded_file.name)[1]
+                    suffix = os.path.splitext(audio_name)[1] or ".wav"
                     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-                        tmp.write(uploaded_file.getvalue())
+                        tmp.write(audio_bytes)
                         tmp_path = tmp.name
 
                     client = genai.Client(api_key=api_key)
@@ -172,7 +226,7 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
                     md_content = (
                         f"# {final_title}\n\n"
                         f"- 作成日: {today_str}\n"
-                        f"- 元ファイル: {uploaded_file.name}\n\n"
+                        f"- 元ファイル: {audio_name}\n\n"
                         f"---\n\n{response.text}\n"
                     )
                     st.session_state["transcript_result"] = md_content
