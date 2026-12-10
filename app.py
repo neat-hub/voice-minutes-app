@@ -1,4 +1,4 @@
-import datetime
+﻿import datetime
 import hmac
 import io
 import json
@@ -9,21 +9,39 @@ import traceback
 import wave
 from zoneinfo import ZoneInfo
 
+
 import streamlit as st
 from google import genai
 from google.genai import types
 
 
+
+
 # 使用するGeminiモデルの既定値（Secretsの GEMINI_MODEL で上書き可能）
-DEFAULT_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_MODEL = "gemini-2.5-flash"
+
+
+# プルダウンで選べるモデル一覧（表示名: モデルID）
+MODEL_OPTIONS = {
+    "Gemini 2.5 Flash（標準・おすすめ）": "gemini-2.5-flash",
+    "Gemini 2.5 Flash-Lite（高速・回数重視）": "gemini-2.5-flash-lite",
+    "Gemini 2.5 Pro（高精度・専門用語向け）": "gemini-2.5-pro",
+    "Gemini 3.5 Flash-Lite（従来モデル）": "gemini-3.5-flash-lite",
+    "その他（モデルIDを直接入力）": "custom",
+}
+
 
 # サーバーはUTC（日本時間より9時間遅れ）で動くため、日付は日本時間で取得する
 JST = ZoneInfo("Asia/Tokyo")
 
 
+
+
 def today_jst() -> str:
     """日本時間の今日の日付（YYYY-MM-DD）を返す"""
     return datetime.datetime.now(JST).strftime("%Y-%m-%d")
+
+
 
 
 # 画面の基本設定（必ずスクリプトの最初に記述する）
@@ -32,6 +50,8 @@ st.set_page_config(
     page_icon="📝",
     layout="wide",
 )
+
+
 
 
 # 見た目の調整（文字サイズ・録音ボタンの大きさ）
@@ -62,6 +82,8 @@ st.markdown(
 )
 
 
+
+
 # ==========================================
 # 1. パスワード認証ブロック
 # ==========================================
@@ -71,12 +93,15 @@ def check_password():
     if not target_password:
         return True
 
+
     if st.session_state.get("password_correct", False):
         return True
+
 
     st.title("🔒 ログイン")
     st.caption("このアプリを利用するにはパスワードを入力してください。")
     pwd = st.text_input("パスワード", type="password")
+
 
     if st.button("ログイン", type="primary"):
         if hmac.compare_digest(pwd, target_password):
@@ -87,8 +112,12 @@ def check_password():
     return False
 
 
+
+
 if not check_password():
     st.stop()
+
+
 
 
 def wav_info(data: bytes):
@@ -99,6 +128,8 @@ def wav_info(data: bytes):
             return w.getnframes() / float(w.getframerate()), size_mb
     except Exception:
         return None, size_mb
+
+
 
 
 def generate_metadata(client, model, text: str):
@@ -112,6 +143,7 @@ def generate_metadata(client, model, text: str):
     ・内容にないことは創作しない。
     【出力形式】
     {{"title": "...", "tags": ["...", "..."], "keywords": ["...", "..."]}}
+
 
     【内容】
     {text[:30000]}
@@ -128,9 +160,13 @@ def generate_metadata(client, model, text: str):
         return None
 
 
+
+
 def clean_tag(tag) -> str:
     """Obsidianで使えるタグ文字（文字・数字・_ - /）だけを残す"""
     return re.sub(r"[^\w\-/]", "", str(tag).replace(" ", "").replace("\u3000", ""))
+
+
 
 
 def clean_list(items, limit: int = 5, tag: bool = False):
@@ -144,6 +180,8 @@ def clean_list(items, limit: int = 5, tag: bool = False):
     return out[:limit]
 
 
+
+
 def with_date_prefix(title: str, date_str: str) -> str:
     """タイトルの先頭に必ず日付（YYYY-MM-DD）を付ける。すでに日付があれば重ねない"""
     title = title.strip()
@@ -152,15 +190,21 @@ def with_date_prefix(title: str, date_str: str) -> str:
     return f"{date_str}_{title}" if title else date_str
 
 
+
+
 def yaml_quote(value: str) -> str:
     """YAMLの文字列として安全に囲む"""
     return '"' + str(value).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
 
 
 def sanitize_filename(name: str, default: str = "note") -> str:
     """ファイル名に使えない文字を除去する"""
     cleaned = re.sub(r'[\\/:*?"<>|]+', "_", name).strip()
     return cleaned if cleaned else default
+
+
 
 
 # ==========================================
@@ -173,6 +217,7 @@ with st.sidebar:
         ["🎙️ AI音声文字起こし＆議事録", "📝 Keep風 ToDoメモ"],
     )
 
+
     st.divider()
     st.header("⚙️ 設定")
     api_key = str(st.secrets.get("GEMINI_API_KEY", "")).strip()
@@ -181,8 +226,40 @@ with st.sidebar:
     else:
         api_key = st.text_input("Gemini APIキーを入力", type="password").strip()
 
-    model_name = str(st.secrets.get("GEMINI_MODEL", DEFAULT_MODEL)).strip() or DEFAULT_MODEL
-    st.caption(f"使用モデル: {model_name}")
+
+    # Secretsに GEMINI_MODEL があればそれを初期選択にする
+    secret_model = str(st.secrets.get("GEMINI_MODEL", DEFAULT_MODEL)).strip() or DEFAULT_MODEL
+    option_labels = list(MODEL_OPTIONS.keys())
+    option_values = list(MODEL_OPTIONS.values())
+
+
+    if secret_model in option_values:
+        default_idx = option_values.index(secret_model)
+    else:
+        default_idx = option_values.index("custom")
+
+
+    selected_label = st.selectbox(
+        "使用モデルを選択",
+        option_labels,
+        index=default_idx,
+        help="無料枠では Flash がバランス良くおすすめです。制限エラー（429）が出たら Flash-Lite に切り替えてください。",
+    )
+
+
+    if MODEL_OPTIONS[selected_label] == "custom":
+        fallback_custom = secret_model if secret_model not in option_values else DEFAULT_MODEL
+        model_name = st.text_input(
+            "モデルIDを入力",
+            value=fallback_custom,
+            placeholder="例：gemini-2.5-flash",
+        ).strip() or DEFAULT_MODEL
+    else:
+        model_name = MODEL_OPTIONS[selected_label]
+
+
+    st.caption(f"現在のモデルID: `{model_name}`")
+
 
     if st.secrets.get("APP_PASSWORD", ""):
         st.divider()
@@ -191,12 +268,15 @@ with st.sidebar:
             st.rerun()
 
 
+
+
 # ==========================================
 # 3. 機能A：AI音声文字起こし＆議事録（Obsidian用 .md 出力）
 # ==========================================
 if app_mode == "🎙️ AI音声文字起こし＆議事録":
     st.title("🎙️ AI音声文字起こし＆議事録作成")
     st.caption("音声ファイルをアップロードすると、Gemini APIが解析し、Obsidian用のMarkdown（.md）で保存できます。")
+
 
     note_title = st.text_input(
         "保存時のノートタイトル（省略時はAIが自動命名。先頭に日付が自動で付きます）",
@@ -207,6 +287,7 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
         value=True,
     )
 
+
     mode = st.radio(
         "作成する形式を選択してください：",
         [
@@ -215,14 +296,17 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
         ],
     )
 
+
     input_method = st.radio(
         "音声の入力方法を選択してください：",
         ["📁 ファイルをアップロード", "🎤 ブラウザで録音"],
         horizontal=True,
     )
 
+
     audio_bytes = None  # 文字起こし対象の音声データ
     audio_name = None  # 元ファイル名（録音の場合は自動命名）
+
 
     if input_method == "📁 ファイルをアップロード":
         uploaded_file = st.file_uploader(
@@ -251,11 +335,13 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
                 stamp = datetime.datetime.now(JST).strftime("%Y%m%d_%H%M%S")
                 audio_name = f"recording_{stamp}.wav"
 
+
                 duration, size_mb = wav_info(audio_bytes)
                 if duration is not None:
                     st.caption(f"録音時間: {int(duration // 60)}分{int(duration % 60)}秒 / サイズ: {size_mb:.1f} MB")
                 else:
                     st.caption(f"サイズ: {size_mb:.1f} MB")
+
 
                 st.download_button(
                     label="💾 録音データ（.wav）を保存",
@@ -264,13 +350,15 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
                     mime="audio/wav",
                 )
 
+
     if audio_bytes is not None:
         if st.button("🚀 文字起こし・作成を実行", type="primary"):
             if not api_key:
                 st.error("左側のサイドバー（またはSecrets）にGemini APIキーを設定してください。")
                 st.stop()
 
-            with st.spinner("音声をアップロードしてAIが解析中...（数分かかる場合があります）"):
+
+            with st.spinner(f"音声をアップロードして {model_name} で解析中...（数分かかる場合があります）"):
                 tmp_path = None
                 audio_file = None
                 client = None
@@ -280,8 +368,10 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
                         tmp.write(audio_bytes)
                         tmp_path = tmp.name
 
+
                     client = genai.Client(api_key=api_key)
                     audio_file = client.files.upload(file=tmp_path)
+
 
                     if "議事録形式" in mode:
                         prompt = """
@@ -304,14 +394,17 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
                         ・話者が切り替わるタイミングがわかる場合は改行して区別すること。
                         """
 
+
                     response = client.models.generate_content(
                         model=model_name,
                         contents=[audio_file, prompt],
                     )
 
+
                     today_str = today_jst()
                     kind = "議事録" if "議事録形式" in mode else "文字起こし"
                     body_text = response.text
+
 
                     # AIによるタイトル・タグ・キーワード生成（失敗しても本文は保存される）
                     meta = generate_metadata(client, model_name, body_text) if use_ai_meta else None
@@ -319,12 +412,15 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
                     if use_ai_meta and not meta:
                         st.warning("タイトル・タグの自動生成に失敗したため、既定の内容で保存します。")
 
+
                     # タイトル：手入力 > AI生成 > 既定名 の順に採用し、必ず先頭に日付を付ける
                     base_title = note_title.strip() or str(meta.get("title", "")).strip() or kind
                     final_title = with_date_prefix(base_title, today_str)
 
+
                     tags = clean_list([kind, "音声メモ"] + list(meta.get("tags", []) or []), limit=7, tag=True)
                     keywords = clean_list(meta.get("keywords", []), limit=5)
+
 
                     # Obsidianのプロパティ（YAML）
                     front_lines = [
@@ -333,22 +429,26 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
                         f"date: {today_str}",
                         f"tags: [{', '.join(tags)}]",
                         f"source: {yaml_quote(audio_name)}",
+                        f"model: {yaml_quote(model_name)}",
                     ]
                     if keywords:
                         front_lines.append("keywords: [" + ", ".join(yaml_quote(f"[[{k}]]") for k in keywords) + "]")
                     front_lines.append("---")
                     frontmatter = "\n".join(front_lines)
 
+
                     body_md = f"# {final_title}\n\n- 作成日: {today_str}\n- 元ファイル: {audio_name}\n"
                     if keywords:
                         body_md += "- 関連キーワード: " + " ".join(f"[[{k}]]" for k in keywords) + "\n"
                     body_md += f"\n---\n\n{body_text}\n"
 
+
                     st.session_state["transcript_result"] = frontmatter + "\n\n" + body_md
                     st.session_state["transcript_preview"] = body_md
                     st.session_state["transcript_frontmatter"] = frontmatter
                     st.session_state["transcript_filename"] = f"{sanitize_filename(final_title)}.md"
-                    st.success("完了しました！")
+                    st.success(f"完了しました！（使用モデル: {model_name}）")
+
 
                 except Exception as e:
                     st.error(f"エラーが発生しました: {e}")
@@ -364,6 +464,7 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
                     if tmp_path and os.path.exists(tmp_path):
                         os.remove(tmp_path)
 
+
     if st.session_state.get("transcript_result"):
         st.divider()
         with st.expander("🏷️ Obsidianプロパティ（タイトル・タグ・キーワード）", expanded=True):
@@ -377,6 +478,8 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
         )
 
 
+
+
 # ==========================================
 # 4. 機能B：Keep風 ToDoメモ（Obsidian用 .md 出力）
 # ==========================================
@@ -384,8 +487,10 @@ else:
     st.title("📝 Keep風 ToDoメモ")
     st.caption("メモやToDoをカード形式で整理し、Obsidian用のMarkdown（.md）としてダウンロードできます。（※ブラウザを閉じるとリセットされるため、必要なメモは .md で保存してください）")
 
+
     if "keep_cards" not in st.session_state:
         st.session_state["keep_cards"] = []
+
 
     with st.container(border=True):
         memo_title = st.text_input("タイトル", placeholder="例：買い物リスト / アイデアメモ")
@@ -395,6 +500,7 @@ else:
             placeholder="牛乳を買う\n資料のレビューを依頼する\nObsidianに保存する",
         )
         memo_tags = st.text_input("タグ（任意・半角スペース区切り）", placeholder="例：todo 仕事")
+
 
         if st.button("➕ カードを追加", type="primary"):
             lines = [line.strip() for line in memo_items.splitlines() if line.strip()]
@@ -412,6 +518,7 @@ else:
                 )
                 st.rerun()
 
+
     cards = st.session_state["keep_cards"]
     if not cards:
         st.info("まだカードがありません。上の入力欄からメモを追加してください。")
@@ -424,6 +531,7 @@ else:
                     if card["tags"]:
                         st.caption(f"🏷️ {card['tags']}")
 
+
                     for t_idx, todo in enumerate(card["todos"]):
                         checked = st.checkbox(
                             todo["text"],
@@ -431,6 +539,7 @@ else:
                             key=f"todo_{card['id']}_{t_idx}",
                         )
                         card["todos"][t_idx]["done"] = checked
+
 
                     # Obsidian用 Markdown (.md) 生成
                     today_str = today_jst()
@@ -448,6 +557,7 @@ else:
                         mark = "x" if todo["done"] else " "
                         md_lines.append(f"- [{mark}] {todo['text']}")
                     md_text = "\n".join(md_lines) + "\n"
+
 
                     c1, c2 = st.columns(2)
                     with c1:
