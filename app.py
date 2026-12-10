@@ -5,6 +5,7 @@ import json
 import os
 import re
 import tempfile
+import time
 import traceback
 import wave
 from zoneinfo import ZoneInfo
@@ -17,18 +18,13 @@ from google.genai import types
 
 
 
-# 使用するGeminiモデルの既定値（Secretsの GEMINI_MODEL で上書き可能）
-DEFAULT_MODEL = "gemini-2.5-flash"
-
-
-# プルダウンで選べるモデル一覧（表示名: モデルID）
-MODEL_OPTIONS = {
-    "Gemini 2.5 Flash（標準・おすすめ）": "gemini-2.5-flash",
-    "Gemini 2.5 Flash-Lite（高速・回数重視）": "gemini-2.5-flash-lite",
-    "Gemini 2.5 Pro（高精度・専門用語向け）": "gemini-2.5-pro",
-    "Gemini 3.5 Flash-Lite（従来モデル）": "gemini-3.5-flash-lite",
-    "その他（モデルIDを直接入力）": "custom",
-}
+# 通信エラー時やAPIキー未入力時に使う予備モデル一覧
+FALLBACK_MODELS = [
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-pro",
+    "gemini-3.5-flash-lite",
+]
 
 
 # サーバーはUTC（日本時間より9時間遅れ）で動くため、日付は日本時間で取得する
@@ -55,7 +51,6 @@ st.set_page_config(
 
 
 # 見た目の調整（文字サイズ・録音ボタンの大きさ）
-# 数値を変えるだけで調整できます（rem=文字の大きさ、px=ボタンの大きさ）
 st.markdown(
     """
     <style>
@@ -120,6 +115,112 @@ if not check_password():
 
 
 
+# ==========================================
+# 2. モデル自動取得＆並び替えヘルパー
+# ==========================================
+def model_sort_key(model_id: str):
+    """新しい世代の Flash -> Flash-Lite -> Pro の順に並べるための優先度キー"""
+    m = model_id.lower()
+    # バージョン番号を抽出（例: gemini-2.5-flash -> (2, 5)）
+    ver_match = re.search(r"gemini-(\d+)(?:\.(\d+))?", m)
+    major = int(ver_match.group(1)) if ver_match else 0
+    minor = int(ver_match.group(2)) if (ver_match and ver_match.group(2)) else 0
+
+
+    # 種類の優先度（小さいほど上）
+    if "flash" in m and "lite" not in m:
+        tier = 0
+    elif "flash-lite" in m or "lite" in m:
+        tier = 1
+    elif "pro" in m:
+        tier = 2
+    else:
+        tier = 3
+
+
+    # preview / exp より安定版を少し優先
+    is_preview = 1 if ("preview" in m or "exp" in m) else 0
+    return (-major, -minor, tier, is_preview, m)
+
+
+
+
+def format_model_label(model_id: str) -> str:
+    """プルダウン用の分かりやすいラベルを作る"""
+    m = model_id.lower()
+    if "flash" in m and "lite" not in m and "preview" not in m and "exp" not in m:
+        badge = " ★バランスおすすめ"
+    elif "lite" in m and "preview" not in m:
+        badge = " ⚡高速・回数重視"
+    elif "pro" in m and "preview" not in m:
+        badge = " 🎯高精度"
+    else:
+        badge = ""
+    return f"{model_id}{badge}"
+
+
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_available_models(api_key: str) -> list[str]:
+    """Google APIから現在利用可能なGeminiモデル一覧を自動取得する（1時間キャッシュ）"""
+    if not api_key:
+        return FALLBACK_MODELS.copy()
+
+
+    # 音声文字起こしに不向きな専用モデルを除外するキーワード
+    exclude_keywords = (
+        "embedding",
+        "imagen",
+        "veo",
+        "aqa",
+        "tts",
+        "audio",
+        "robotics",
+        "computer-use",
+        "deep-research",
+        "gemma",
+        "learnlm",
+        "nano",
+    )
+
+
+    try:
+        client = genai.Client(api_key=api_key)
+        found = []
+        for model in client.models.list():
+            name = getattr(model, "name", "") or ""
+            short_id = name.replace("models/", "")
+            if not short_id.startswith("gemini-"):
+                continue
+            if any(k in short_id.lower() for k in exclude_keywords):
+                continue
+
+
+            # generateContent に対応しているモデルのみ抽出
+            actions = getattr(model, "supported_actions", None) or getattr(
+                model, "supported_generation_methods", None
+            )
+            if actions and "generateContent" not in actions:
+                continue
+
+
+            if short_id not in found:
+                found.append(short_id)
+
+
+        if not found:
+            return FALLBACK_MODELS.copy()
+
+
+        found.sort(key=model_sort_key)
+        return found
+    except Exception:
+        return FALLBACK_MODELS.copy()
+
+
+
+
 def wav_info(data: bytes):
     """WAVデータの録音時間（秒）とサイズ（MB）を返す。失敗時は (None, サイズ)"""
     size_mb = len(data) / 1024 / 1024
@@ -133,16 +234,17 @@ def wav_info(data: bytes):
 
 
 def generate_metadata(client, model, text: str):
-    """文字起こし結果から、タイトル・タグ・キーワードをAIに考えてもらう。失敗しても None を返すだけ"""
+    """文字起こし結果から、タイトル・1行要約・タグ・キーワードをAIに考えてもらう"""
     meta_prompt = f"""
-    以下は会議や音声メモの内容です。Obsidianでの検索に役立つ情報をJSONだけで返してください。
+    以下は会議や音声メモの内容です。Obsidianでの検索・一覧表示に役立つ情報をJSONだけで返してください。
     【ルール】
     ・title：内容を表す短いタイトル（25文字以内）。日付は含めない。
+    ・summary：全体の要点を1文（50文字以内）で簡潔にまとめる。
     ・tags：タグ候補を3〜5個。日本語の短い名詞で、スペース・記号・#は使わない。
     ・keywords：重要な固有名詞や用語を3〜5個。
     ・内容にないことは創作しない。
     【出力形式】
-    {{"title": "...", "tags": ["...", "..."], "keywords": ["...", "..."]}}
+    {{"title": "...", "summary": "...", "tags": ["...", "..."], "keywords": ["...", "..."]}}
 
 
     【内容】
@@ -208,7 +310,7 @@ def sanitize_filename(name: str, default: str = "note") -> str:
 
 
 # ==========================================
-# 2. サイドバー（機能切り替え・APIキー・モデル・ログアウト）
+# 3. サイドバー（機能切り替え・APIキー・モデル自動取得・ログアウト）
 # ==========================================
 with st.sidebar:
     st.header("🧭 機能切り替え")
@@ -227,38 +329,62 @@ with st.sidebar:
         api_key = st.text_input("Gemini APIキーを入力", type="password").strip()
 
 
-    # Secretsに GEMINI_MODEL があればそれを初期選択にする
-    secret_model = str(st.secrets.get("GEMINI_MODEL", DEFAULT_MODEL)).strip() or DEFAULT_MODEL
-    option_labels = list(MODEL_OPTIONS.keys())
-    option_values = list(MODEL_OPTIONS.values())
+    # 利用可能なモデル一覧を自動取得
+    available_models = fetch_available_models(api_key)
+    secret_model = str(st.secrets.get("GEMINI_MODEL", "")).strip()
 
 
-    if secret_model in option_values:
-        default_idx = option_values.index(secret_model)
+    # Secrets指定モデルが一覧に無ければ先頭に追加
+    if secret_model and secret_model not in available_models:
+        available_models = [secret_model] + available_models
+
+
+    # プルダウン選択肢を作成（最後に手入力オプションを追加）
+    CUSTOM_OPTION = "✏️ その他（モデルIDを直接入力）"
+    dropdown_choices = available_models + [CUSTOM_OPTION]
+
+
+    default_index = 0
+    if secret_model and secret_model in dropdown_choices:
+        default_index = dropdown_choices.index(secret_model)
+
+
+    col_sel, col_ref = st.columns([5, 1])
+    with col_sel:
+        selected_choice = st.selectbox(
+            "使用モデル（自動取得）",
+            dropdown_choices,
+            index=default_index,
+            format_func=lambda x: x if x == CUSTOM_OPTION else format_model_label(x),
+            help="APIから現在使えるモデルを自動取得しています。新しい世代が出ると自動で一覧に追加されます。",
+        )
+    with col_ref:
+        st.write("")
+        st.write("")
+        if st.button("🔄", help="モデル一覧を最新に更新"):
+            fetch_available_models.clear()
+            st.rerun()
+
+
+    if selected_choice == CUSTOM_OPTION:
+        model_name = (
+            st.text_input(
+                "モデルIDを入力",
+                value=secret_model or available_models[0],
+                placeholder="例：gemini-2.5-flash",
+            ).strip()
+            or available_models[0]
+        )
     else:
-        default_idx = option_values.index("custom")
+        model_name = selected_choice
 
 
-    selected_label = st.selectbox(
-        "使用モデルを選択",
-        option_labels,
-        index=default_idx,
-        help="無料枠では Flash がバランス良くおすすめです。制限エラー（429）が出たら Flash-Lite に切り替えてください。",
+    # おまけ①：制限エラー時の自動リトライ設定
+    auto_fallback = st.checkbox(
+        "🛡️ 制限エラー時に別モデルで自動再試行",
+        value=True,
+        help="無料枠の上限（429エラー）や混雑時に、自動で別のFlash/Liteモデルに切り替えて再実行します。",
     )
-
-
-    if MODEL_OPTIONS[selected_label] == "custom":
-        fallback_custom = secret_model if secret_model not in option_values else DEFAULT_MODEL
-        model_name = st.text_input(
-            "モデルIDを入力",
-            value=fallback_custom,
-            placeholder="例：gemini-2.5-flash",
-        ).strip() or DEFAULT_MODEL
-    else:
-        model_name = MODEL_OPTIONS[selected_label]
-
-
-    st.caption(f"現在のモデルID: `{model_name}`")
 
 
     if st.secrets.get("APP_PASSWORD", ""):
@@ -271,19 +397,30 @@ with st.sidebar:
 
 
 # ==========================================
-# 3. 機能A：AI音声文字起こし＆議事録（Obsidian用 .md 出力）
+# 4. 機能A：AI音声文字起こし＆議事録（Obsidian用 .md 出力）
 # ==========================================
 if app_mode == "🎙️ AI音声文字起こし＆議事録":
     st.title("🎙️ AI音声文字起こし＆議事録作成")
-    st.caption("音声ファイルをアップロードすると、Gemini APIが解析し、Obsidian用のMarkdown（.md）で保存できます。")
+    st.caption("音声ファイルをアップロードまたは録音すると、Gemini APIが解析し、Obsidian用のMarkdown（.md）で保存できます。")
 
 
     note_title = st.text_input(
         "保存時のノートタイトル（省略時はAIが自動命名。先頭に日付が自動で付きます）",
         placeholder="例：定例ミーティング議事録",
     )
+
+
+    # おまけ②：専門用語・固有名詞の事前ヒント欄
+    with st.expander("💡 精度アップ設定（人名・固有名詞・専門用語の事前メモ）", expanded=False):
+        custom_terms = st.text_area(
+            "音声に出てくる漢字・人名・専門用語などをメモしておくと誤変換が減ります（任意）",
+            height=70,
+            placeholder="例：参加者：田中、佐藤／プロジェクト名：〇〇システム／用語：Obsidian、Streamlit",
+        )
+
+
     use_ai_meta = st.checkbox(
-        "🏷️ AIでタイトル・タグ・キーワードを自動生成する（Obsidianでの検索用）",
+        "🏷️ AIでタイトル・1行要約・タグ・キーワードを自動生成する（Obsidian用）",
         value=True,
     )
 
@@ -304,8 +441,8 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
     )
 
 
-    audio_bytes = None  # 文字起こし対象の音声データ
-    audio_name = None  # 元ファイル名（録音の場合は自動命名）
+    audio_bytes = None
+    audio_name = None
 
 
     if input_method == "📁 ファイルをアップロード":
@@ -358,6 +495,7 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
                 st.stop()
 
 
+            start_time = time.time()
             with st.spinner(f"音声をアップロードして {model_name} で解析中...（数分かかる場合があります）"):
                 tmp_path = None
                 audio_file = None
@@ -373,12 +511,22 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
                     audio_file = client.files.upload(file=tmp_path)
 
 
+                    hint_block = ""
+                    if custom_terms.strip():
+                        hint_block = f"""
+                        【固有名詞・専門用語の参考辞書】
+                        以下の表記を優先して正確に書き起こしてください：
+                        {custom_terms.strip()}
+                        """
+
+
                     if "議事録形式" in mode:
-                        prompt = """
+                        prompt = f"""
                         この音声データの内容を聞き取り、ビジネス用の議事録にまとめてください。
                         【ルール】
                         ・事実関係や発言の意図を変えず、推測で内容を創作しないこと。
                         ・句読点や改行を整え、読みやすい日本語にすること。
+                        {hint_block}
                         【出力フォーマット】
                         ## 1. 会議の概要・結論（3〜5行）
                         ## 2. 決定事項（箇条書き）
@@ -386,19 +534,54 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
                         ## 4. 主な議論の詳細（トピック別に見出しをつけて整理）
                         """
                     else:
-                        prompt = """
+                        prompt = f"""
                         この音声データの発言内容を、省略せずにすべて文字起こししてください。
                         【ルール】
                         ・「えーと」「あのー」などのフィラー（つなぎ言葉）は削除すること。
                         ・適切な句読点（「、」「。」）と改行を補うこと。
                         ・話者が切り替わるタイミングがわかる場合は改行して区別すること。
+                        {hint_block}
                         """
 
 
-                    response = client.models.generate_content(
-                        model=model_name,
-                        contents=[audio_file, prompt],
-                    )
+                    # 試行するモデル順（選択モデルを先頭に、自動リトライONなら他モデルも候補にする）
+                    candidate_models = [model_name]
+                    if auto_fallback:
+                        for m in available_models:
+                            if m not in candidate_models and ("flash" in m.lower()):
+                                candidate_models.append(m)
+                            if len(candidate_models) >= 3:
+                                break
+
+
+                    response = None
+                    used_model = model_name
+                    last_error = None
+
+
+                    for idx, try_model in enumerate(candidate_models):
+                        try:
+                            response = client.models.generate_content(
+                                model=try_model,
+                                contents=[audio_file, prompt],
+                            )
+                            used_model = try_model
+                            if idx > 0:
+                                st.info(f"選択モデルが混雑・制限中だったため、`{used_model}` に自動切り替えして完了しました。")
+                            break
+                        except Exception as api_err:
+                            last_error = api_err
+                            err_str = str(api_err)
+                            # 429(上限) / 503(混雑) / 404(廃止) の場合のみ次モデルを試す
+                            if idx < len(candidate_models) - 1 and any(
+                                code in err_str for code in ("429", "503", "404", "RESOURCE_EXHAUSTED")
+                            ):
+                                continue
+                            raise
+
+
+                    if response is None and last_error is not None:
+                        raise last_error
 
 
                     today_str = today_jst()
@@ -406,16 +589,16 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
                     body_text = response.text
 
 
-                    # AIによるタイトル・タグ・キーワード生成（失敗しても本文は保存される）
-                    meta = generate_metadata(client, model_name, body_text) if use_ai_meta else None
+                    # AIによるタイトル・1行要約・タグ・キーワード生成
+                    meta = generate_metadata(client, used_model, body_text) if use_ai_meta else None
                     meta = meta or {}
                     if use_ai_meta and not meta:
                         st.warning("タイトル・タグの自動生成に失敗したため、既定の内容で保存します。")
 
 
-                    # タイトル：手入力 > AI生成 > 既定名 の順に採用し、必ず先頭に日付を付ける
                     base_title = note_title.strip() or str(meta.get("title", "")).strip() or kind
                     final_title = with_date_prefix(base_title, today_str)
+                    summary_text = str(meta.get("summary", "")).strip()
 
 
                     tags = clean_list([kind, "音声メモ"] + list(meta.get("tags", []) or []), limit=7, tag=True)
@@ -427,10 +610,16 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
                         "---",
                         f"title: {yaml_quote(final_title)}",
                         f"date: {today_str}",
-                        f"tags: [{', '.join(tags)}]",
-                        f"source: {yaml_quote(audio_name)}",
-                        f"model: {yaml_quote(model_name)}",
                     ]
+                    if summary_text:
+                        front_lines.append(f"summary: {yaml_quote(summary_text)}")
+                    front_lines.extend(
+                        [
+                            f"tags: [{', '.join(tags)}]",
+                            f"source: {yaml_quote(audio_name)}",
+                            f"model: {yaml_quote(used_model)}",
+                        ]
+                    )
                     if keywords:
                         front_lines.append("keywords: [" + ", ".join(yaml_quote(f"[[{k}]]") for k in keywords) + "]")
                     front_lines.append("---")
@@ -438,24 +627,29 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
 
 
                     body_md = f"# {final_title}\n\n- 作成日: {today_str}\n- 元ファイル: {audio_name}\n"
+                    if summary_text:
+                        body_md += f"- 要約: {summary_text}\n"
                     if keywords:
                         body_md += "- 関連キーワード: " + " ".join(f"[[{k}]]" for k in keywords) + "\n"
                     body_md += f"\n---\n\n{body_text}\n"
 
 
+                    elapsed = time.time() - start_time
                     st.session_state["transcript_result"] = frontmatter + "\n\n" + body_md
                     st.session_state["transcript_preview"] = body_md
                     st.session_state["transcript_frontmatter"] = frontmatter
                     st.session_state["transcript_filename"] = f"{sanitize_filename(final_title)}.md"
-                    st.success(f"完了しました！（使用モデル: {model_name}）")
+                    st.session_state["transcript_stats"] = (
+                        f"使用モデル: `{used_model}` / 処理時間: {elapsed:.1f}秒 / 文字数: {len(body_text):,}文字"
+                    )
+                    st.success("完了しました！")
 
 
                 except Exception as e:
                     st.error(f"エラーが発生しました: {e}")
                     st.code(traceback.format_exc())
                 finally:
-                    # プライバシー保護のため、成功・失敗に関わらず
-                    # APIサーバー上のファイルと一時ファイルを必ず削除する
+                    # プライバシー保護のため、APIサーバー上のファイルと一時ファイルを必ず削除
                     if client is not None and audio_file is not None:
                         try:
                             client.files.delete(name=audio_file.name)
@@ -467,7 +661,9 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
 
     if st.session_state.get("transcript_result"):
         st.divider()
-        with st.expander("🏷️ Obsidianプロパティ（タイトル・タグ・キーワード）", expanded=True):
+        if st.session_state.get("transcript_stats"):
+            st.caption(st.session_state["transcript_stats"])
+        with st.expander("🏷️ Obsidianプロパティ（タイトル・要約・タグ・キーワード）", expanded=True):
             st.code(st.session_state.get("transcript_frontmatter", ""), language="yaml")
         st.markdown(st.session_state.get("transcript_preview", st.session_state["transcript_result"]))
         st.download_button(
@@ -481,7 +677,7 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
 
 
 # ==========================================
-# 4. 機能B：Keep風 ToDoメモ（Obsidian用 .md 出力）
+# 5. 機能B：Keep風 ToDoメモ（Obsidian用 .md 出力）
 # ==========================================
 else:
     st.title("📝 Keep風 ToDoメモ")
