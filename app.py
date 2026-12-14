@@ -574,7 +574,7 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
                             m for m in available_models
                             if m != model_name and "flash" in m.lower()
                         ]
-                        extras.sort(key=_fallback_rank) # 同順位は新しい世代が先（並び順を維持）
+                        extras.sort(key=_fallback_rank)  # 同順位は新しい世代が先（並び順を維持）
                         for m in extras:
                             candidate_models.append(m)
                             if len(candidate_models) >= 5:
@@ -613,10 +613,10 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
                                         )
                                         time.sleep(wait)
                                         continue
-                                    break # このモデルは諦めて次のモデルへ
+                                    break  # このモデルは諦めて次のモデルへ
                                 if any(c in err_str for c in SWITCH_CODES):
-                                    break # 次のモデルへ
-                                raise # 想定外のエラーはそのまま表示
+                                    break  # 次のモデルへ
+                                raise  # 想定外のエラーはそのまま表示
                         if response is not None:
                             if idx > 0:
                                 st.info(f"選択モデルが混雑・制限中だったため、`{used_model}` に自動切り替えして完了しました。")
@@ -642,4 +642,185 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
 
 
                     # AIによるタイトル・1行要約・タグ・キーワード生成
-                    meta = generate_metadata(client, used_model, body_text) if use_a
+                    meta = generate_metadata(client, used_model, body_text) if use_ai_meta else None
+                    meta = meta or {}
+                    if use_ai_meta and not meta:
+                        st.warning("タイトル・タグの自動生成に失敗したため、既定の内容で保存します。")
+
+
+                    base_title = note_title.strip() or str(meta.get("title", "")).strip() or kind
+                    final_title = with_date_prefix(base_title, today_str)
+                    summary_text = str(meta.get("summary", "")).strip()
+
+
+                    tags = clean_list([kind, "音声メモ"] + list(meta.get("tags", []) or []), limit=7, tag=True)
+                    keywords = clean_list(meta.get("keywords", []), limit=5)
+
+
+                    # Obsidianのプロパティ（YAML）
+                    front_lines = [
+                        "---",
+                        f"title: {yaml_quote(final_title)}",
+                        f"date: {today_str}",
+                    ]
+                    if summary_text:
+                        front_lines.append(f"summary: {yaml_quote(summary_text)}")
+                    front_lines.extend(
+                        [
+                            f"tags: [{', '.join(tags)}]",
+                            f"source: {yaml_quote(audio_name)}",
+                            f"model: {yaml_quote(used_model)}",
+                        ]
+                    )
+                    if keywords:
+                        front_lines.append("keywords: [" + ", ".join(yaml_quote(f"[[{k}]]") for k in keywords) + "]")
+                    front_lines.append("---")
+                    frontmatter = "\n".join(front_lines)
+
+
+                    body_md = f"# {final_title}\n\n- 作成日: {today_str}\n- 元ファイル: {audio_name}\n"
+                    if summary_text:
+                        body_md += f"- 要約: {summary_text}\n"
+                    if keywords:
+                        body_md += "- 関連キーワード: " + " ".join(f"[[{k}]]" for k in keywords) + "\n"
+                    body_md += f"\n---\n\n{body_text}\n"
+
+
+                    elapsed = time.time() - start_time
+                    st.session_state["transcript_result"] = frontmatter + "\n\n" + body_md
+                    st.session_state["transcript_preview"] = body_md
+                    st.session_state["transcript_frontmatter"] = frontmatter
+                    st.session_state["transcript_filename"] = f"{sanitize_filename(final_title)}.md"
+                    st.session_state["transcript_stats"] = (
+                        f"使用モデル: `{used_model}` / 処理時間: {elapsed:.1f}秒 / 文字数: {len(body_text):,}文字"
+                    )
+                    st.success("完了しました！")
+
+
+                except Exception as e:
+                    st.error(f"エラーが発生しました: {e}")
+                    st.code(traceback.format_exc())
+                finally:
+                    # プライバシー保護のため、APIサーバー上のファイルと一時ファイルを必ず削除
+                    if client is not None and audio_file is not None:
+                        try:
+                            client.files.delete(name=audio_file.name)
+                        except Exception:
+                            pass
+                    if tmp_path and os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+
+
+    if st.session_state.get("transcript_result"):
+        st.divider()
+        if st.session_state.get("transcript_stats"):
+            st.caption(st.session_state["transcript_stats"])
+        # スマホで長い本文を最後までスクロールしなくても保存できるよう、先に配置する
+        st.download_button(
+            label="📥 Obsidian用ファイル（.md）でダウンロード",
+            data=st.session_state["transcript_result"],
+            file_name=st.session_state.get("transcript_filename", "minutes.md"),
+            mime="text/markdown",
+            type="primary",
+        )
+        with st.expander("🏷️ Obsidianプロパティ（タイトル・要約・タグ・キーワード）", expanded=False):
+            st.code(st.session_state.get("transcript_frontmatter", ""), language="yaml")
+        st.markdown(st.session_state.get("transcript_preview", st.session_state["transcript_result"]))
+
+
+
+
+# ==========================================
+# 5. 機能B：Keep風 ToDoメモ（Obsidian用 .md 出力）
+# ==========================================
+else:
+    st.title("📝 Keep風 ToDoメモ")
+    st.caption("メモやToDoをカード形式で整理し、Obsidian用のMarkdown（.md）としてダウンロードできます。（※ブラウザを閉じるとリセットされるため、必要なメモは .md で保存してください）")
+
+
+    if "keep_cards" not in st.session_state:
+        st.session_state["keep_cards"] = []
+
+
+    with st.container(border=True):
+        memo_title = st.text_input("タイトル", placeholder="例：買い物リスト / アイデアメモ")
+        memo_items = st.text_area(
+            "タスク・メモ（1行につき1つのチェックボックスになります）",
+            height=120,
+            placeholder="牛乳を買う\n資料のレビューを依頼する\nObsidianに保存する",
+        )
+        memo_tags = st.text_input("タグ（任意・半角スペース区切り）", placeholder="例：todo 仕事")
+
+
+        if st.button("➕ カードを追加", type="primary"):
+            lines = [line.strip() for line in memo_items.splitlines() if line.strip()]
+            if not lines:
+                st.warning("タスク・メモを1行以上入力してください。")
+            else:
+                card_title = memo_title.strip() if memo_title.strip() else "無題のメモ"
+                st.session_state["keep_cards"].append(
+                    {
+                        "id": int(datetime.datetime.now().timestamp() * 1000),
+                        "title": card_title,
+                        "tags": memo_tags.strip(),
+                        "todos": [{"text": line, "done": False} for line in lines],
+                    }
+                )
+                st.rerun()
+
+
+    cards = st.session_state["keep_cards"]
+    if not cards:
+        st.info("まだカードがありません。上の入力欄からメモを追加してください。")
+    else:
+        cols = st.columns(3)
+        for idx, card in enumerate(cards):
+            with cols[idx % 3]:
+                with st.container(border=True):
+                    st.subheader(f"📌 {card['title']}")
+                    if card["tags"]:
+                        st.caption(f"🏷️ {card['tags']}")
+
+
+                    for t_idx, todo in enumerate(card["todos"]):
+                        checked = st.checkbox(
+                            todo["text"],
+                            value=todo["done"],
+                            key=f"todo_{card['id']}_{t_idx}",
+                        )
+                        card["todos"][t_idx]["done"] = checked
+
+
+                    # Obsidian用 Markdown (.md) 生成
+                    today_str = today_jst()
+                    md_lines = []
+                    if card["tags"]:
+                        tag_list = " ".join(
+                            t if t.startswith("#") else f"#{t}" for t in card["tags"].split()
+                        )
+                        md_lines.append(tag_list)
+                        md_lines.append("")
+                    md_lines.append(f"# {card['title']}")
+                    md_lines.append(f"- 作成日: {today_str}")
+                    md_lines.append("")
+                    for todo in card["todos"]:
+                        mark = "x" if todo["done"] else " "
+                        md_lines.append(f"- [{mark}] {todo['text']}")
+                    md_text = "\n".join(md_lines) + "\n"
+
+
+                    c1, c2 = st.columns(2)
+                    with c1:
+                        st.download_button(
+                            label="📥 .md 保存",
+                            data=md_text,
+                            file_name=f"{sanitize_filename(card['title'])}.md",
+                            mime="text/markdown",
+                            key=f"dl_{card['id']}",
+                        )
+                    with c2:
+                        if st.button("🗑️ 削除", key=f"del_{card['id']}"):
+                            st.session_state["keep_cards"] = [
+                                c for c in cards if c["id"] != card["id"]
+                            ]
+                            st.rerun()
