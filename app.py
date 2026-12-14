@@ -71,20 +71,17 @@ st.markdown(
         width: 36px !important;
         height: 36px !important;
     }
-    /* 実行ボタンを画面下に固定（スマホでスクロールしなくても押せる） */
-    .st-key-run_btn {
-        position: fixed;
-        bottom: 0;
-        left: 0;
-        right: 0;
-        z-index: 999;
-        padding: 8px 16px calc(8px + env(safe-area-inset-bottom));
-        background: rgba(255, 255, 255, 0.95);
-        backdrop-filter: blur(6px);
+    /* 実行ボタンを大きく・横幅いっぱいにして、スマホで押しやすくする */
+    .st-key-run_btn,
+    .st-key-run_btn [data-testid="stButton"] { width: 100% !important; }
+    .st-key-run_btn button {
+        width: 100% !important;
+        min-height: 56px !important;
+        font-size: 1.1rem !important;
     }
-    /* 固定ボタンに内容が隠れないよう下に余白を確保 */
-    .block-container { padding-bottom: 6rem !important; }
-    </style>
+    /* 画面上部の余白を詰めて、1画面にたくさん表示する */
+    .block-container { padding-top: 3.5rem !important; }
+        </style>
     """,
     unsafe_allow_html=True,
 )
@@ -413,42 +410,37 @@ with st.sidebar:
 # 4. 機能A：AI音声文字起こし＆議事録（Obsidian用 .md 出力）
 # ==========================================
 if app_mode == "🎙️ AI音声文字起こし＆議事録":
-    st.title("🎙️ AI音声文字起こし＆議事録作成")
-    st.caption("音声ファイルをアップロードまたは録音すると、Gemini APIが解析し、Obsidian用のMarkdown（.md）で保存できます。")
+    st.title("🎙️ AI音声文字起こし＆議事録")
+    st.caption("音声を入力して「実行」ボタンを押すと、Obsidian用のMarkdown（.md）で保存できます。")
 
-
-    note_title = st.text_input(
-        "保存時のノートタイトル（省略時はAIが自動命名。先頭に日付が自動で付きます）",
-        placeholder="例：定例ミーティング議事録",
-    )
-
-
-    # おまけ②：専門用語・固有名詞の事前ヒント欄
-    with st.expander("💡 精度アップ設定（人名・固有名詞・専門用語の事前メモ）", expanded=False):
+    # 細かい設定は折りたたみにして、スマホでも実行ボタンが上の方に来るようにする
+    with st.expander("⚙️ 詳細設定（タイトル・専門用語・タグ生成）", expanded=False):
+        note_title = st.text_input(
+            "保存時のノートタイトル（省略時はAIが自動命名。先頭に日付が自動で付きます）",
+            placeholder="例：定例ミーティング議事録",
+        )
         custom_terms = st.text_area(
-            "音声に出てくる漢字・人名・専門用語などをメモしておくと誤変換が減ります（任意）",
+            "人名・固有名詞・専門用語のメモ（任意・誤変換が減ります）",
             height=70,
             placeholder="例：参加者：田中、佐藤／プロジェクト名：〇〇システム／用語：Obsidian、Streamlit",
         )
-
-
-    use_ai_meta = st.checkbox(
-        "🏷️ AIでタイトル・1行要約・タグ・キーワードを自動生成する（Obsidian用）",
-        value=True,
-    )
-
+        use_ai_meta = st.checkbox(
+            "🏷️ AIでタイトル・1行要約・タグ・キーワードを自動生成する（Obsidian用）",
+            value=True,
+        )
 
     mode = st.radio(
-        "作成する形式を選択してください：",
+        "作成する形式：",
         [
-            "議事録形式（要約・決定事項・ネクストアクション）",
-            "発言全文の文字起こし（句読点・誤字修正）",
+            "議事録形式",
+            "発言全文の文字起こし",
         ],
+        horizontal=True,
+        help="議事録形式＝要約・決定事項・ネクストアクションを整理／発言全文＝句読点・誤字を直して全文を書き起こし",
     )
 
-
     input_method = st.radio(
-        "音声の入力方法を選択してください：",
+        "音声の入力方法：",
         ["📁 ファイルをアップロード", "🎤 ブラウザで録音"],
         horizontal=True,
     )
@@ -456,6 +448,7 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
 
     audio_bytes = None
     audio_name = None
+    rec_to_save = None
 
 
     if input_method == "📁 ファイルをアップロード":
@@ -468,11 +461,7 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
             audio_name = uploaded_file.name
             st.audio(audio_bytes)
     else:
-        st.info(
-            "🎤 下のマイクボタンを押すと録音が始まり、もう一度押すと停止します。"
-            "初回はブラウザのマイク使用許可が必要です。"
-            "録音中は画面を閉じたりスリープさせたりしないでください。"
-        )
+        st.info("🎤 マイクボタンで録音開始／停止。初回はマイク許可が必要です。録音中は画面を閉じないでください。")
         if not hasattr(st, "audio_input"):
             st.error(
                 "お使いのStreamlitのバージョンが古く、録音機能を使えません。"
@@ -493,21 +482,25 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
                     st.caption(f"サイズ: {size_mb:.1f} MB")
 
 
-                st.download_button(
-                    label="💾 録音データ（.wav）を保存",
-                    data=audio_bytes,
-                    file_name=audio_name,
-                    mime="audio/wav",
-                )
+                rec_to_save = (audio_bytes, audio_name)
 
 
+    # 実行ボタンは入力欄の直下に置く（音声が無いときは押せない状態で表示）
     run_clicked = st.button(
         "🚀 文字起こし・作成を実行",
         type="primary",
         key="run_btn",
         disabled=(audio_bytes is None),
-        use_container_width=True,
     )
+    if audio_bytes is None:
+        st.caption("↑ 音声をアップロードまたは録音すると、実行ボタンが押せるようになります。")
+    if rec_to_save:
+        st.download_button(
+            label="💾 録音データ（.wav）を保存",
+            data=rec_to_save[0],
+            file_name=rec_to_save[1],
+            mime="audio/wav",
+        )
 
     if audio_bytes is not None:
         if run_clicked:
@@ -517,6 +510,8 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
 
 
             start_time = time.time()
+            if hasattr(st, "toast"):
+                st.toast("解析を開始しました。完了まで画面を閉じないでください。", icon="🚀")
             with st.spinner(f"音声をアップロードして {model_name} で解析中...（数分かかる場合があります）"):
                 tmp_path = None
                 audio_file = None
@@ -684,15 +679,17 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
         st.divider()
         if st.session_state.get("transcript_stats"):
             st.caption(st.session_state["transcript_stats"])
-        with st.expander("🏷️ Obsidianプロパティ（タイトル・要約・タグ・キーワード）", expanded=True):
-            st.code(st.session_state.get("transcript_frontmatter", ""), language="yaml")
-        st.markdown(st.session_state.get("transcript_preview", st.session_state["transcript_result"]))
+        # スマホで長い本文を最後までスクロールしなくても保存できるよう、先に配置する
         st.download_button(
             label="📥 Obsidian用ファイル（.md）でダウンロード",
             data=st.session_state["transcript_result"],
             file_name=st.session_state.get("transcript_filename", "minutes.md"),
             mime="text/markdown",
+            type="primary",
         )
+        with st.expander("🏷️ Obsidianプロパティ（タイトル・要約・タグ・キーワード）", expanded=False):
+            st.code(st.session_state.get("transcript_frontmatter", ""), language="yaml")
+        st.markdown(st.session_state.get("transcript_preview", st.session_state["transcript_result"]))
 
 
 
