@@ -71,6 +71,19 @@ st.markdown(
         width: 36px !important;
         height: 36px !important;
     }
+    /* 実行ボタンを画面下に固定（スマホでスクロールしなくても押せる） */
+    .st-key-run_btn {
+        position: fixed;
+        bottom: 0;
+        left: 0;
+        right: 0;
+        z-index: 999;
+        padding: 8px 16px calc(8px + env(safe-area-inset-bottom));
+        background: rgba(255, 255, 255, 0.95);
+        backdrop-filter: blur(6px);
+    }
+    /* 固定ボタンに内容が隠れないよう下に余白を確保 */
+    .block-container { padding-bottom: 6rem !important; }
     </style>
     """,
     unsafe_allow_html=True,
@@ -488,8 +501,16 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
                 )
 
 
+    run_clicked = st.button(
+        "🚀 文字起こし・作成を実行",
+        type="primary",
+        key="run_btn",
+        disabled=(audio_bytes is None),
+        use_container_width=True,
+    )
+
     if audio_bytes is not None:
-        if st.button("🚀 文字起こし・作成を実行", type="primary"):
+        if run_clicked:
             if not api_key:
                 st.error("左側のサイドバー（またはSecrets）にGemini APIキーを設定してください。")
                 st.stop()
