@@ -15,6 +15,10 @@ import streamlit as st
 from google import genai
 from google.genai import types
 
+# 起動時に最初に選ばれるモデル（Secretsの GEMINI_MODEL があればそちらが優先）。
+# 一覧に無い場合は、安定版のFlashが自動で選ばれる。
+PREFERRED_DEFAULT_MODEL = "gemini-3.5-flash"
+
 # 1回のAI呼び出しを待つ上限（秒）。超えたら次のモデルに切り替える
 GENERATE_TIMEOUT_SEC = 300
 
@@ -375,6 +379,9 @@ with st.sidebar:
     default_index = 0
     if secret_model and secret_model in dropdown_choices:
         default_index = dropdown_choices.index(secret_model)
+    elif PREFERRED_DEFAULT_MODEL in dropdown_choices:
+        # コードで指定した既定モデル（一覧に存在する場合）
+        default_index = dropdown_choices.index(PREFERRED_DEFAULT_MODEL)
     else:
         # 一覧の先頭は最新世代の preview 版になりやすく、応答が止まることがあるため、
         # 指定が無いときは「安定版の Flash」を優先して初期選択にする
