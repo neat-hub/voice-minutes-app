@@ -15,6 +15,9 @@ import streamlit as st
 from google import genai
 from google.genai import types
 
+# 1回のAI呼び出しを待つ上限（秒）。超えたら次のモデルに切り替える
+GENERATE_TIMEOUT_SEC = 300
+
 ALLOWED_AUDIO_EXTS = {
     ".m4a", ".mp3", ".wav", ".mp4", ".ogg", ".webm", ".aac", ".flac",
     ".opus", ".mpga", ".3ga", ".3gp", ".amr",
@@ -372,6 +375,14 @@ with st.sidebar:
     default_index = 0
     if secret_model and secret_model in dropdown_choices:
         default_index = dropdown_choices.index(secret_model)
+    else:
+        # 一覧の先頭は最新世代の preview 版になりやすく、応答が止まることがあるため、
+        # 指定が無いときは「安定版の Flash」を優先して初期選択にする
+        for _i, _m in enumerate(available_models):
+            _ml = _m.lower()
+            if "flash" in _ml and not any(k in _ml for k in ("lite", "preview", "exp")):
+                default_index = _i
+                break
 
 
     col_sel, col_ref = st.columns([5, 1])
@@ -550,7 +561,11 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
                         tmp_path = tmp.name
 
 
-                    client = genai.Client(api_key=api_key)
+                    # 応答が返らず「実行中」で止まり続けるのを防ぐため、1回の通信に上限時間を設ける
+                    client = genai.Client(
+                        api_key=api_key,
+                        http_options=types.HttpOptions(timeout=GENERATE_TIMEOUT_SEC * 1000),
+                    )
                     _ext = os.path.splitext(tmp_path)[1].lower()
                     if _ext in UPLOAD_MIME_OVERRIDES:
                         audio_file = client.files.upload(
@@ -638,6 +653,11 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
                             except Exception as api_err:
                                 last_error = api_err
                                 err_str = str(api_err)
+                                if any(k in err_str.lower() for k in ("timeout", "timed out")):
+                                    status_box.warning(
+                                        f"`{try_model}` から{GENERATE_TIMEOUT_SEC}秒以内に応答がありませんでした。別のモデルに切り替えます..."
+                                    )
+                                    break  # 同じモデルでは待たず、次のモデルへ
                                 if any(c in err_str for c in TRANSIENT_CODES):
                                     if attempt < RETRIES_PER_MODEL - 1:
                                         wait = WAIT_SECONDS[attempt]
@@ -659,6 +679,12 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
                     status_box.empty()
 
                     if response is None:
+                        if last_error is not None and any(k in str(last_error).lower() for k in ("timeout", "timed out")):
+                            raise RuntimeError(
+                                f"試したモデルすべてで{GENERATE_TIMEOUT_SEC}秒以内に応答がありませんでした。"
+                                "音声が長い場合は分割するか、時間をおいて再度お試しください。"
+                                f"\n試したモデル: {', '.join(candidate_models)}"
+                            ) from last_error
                         if last_error is not None and any(c in str(last_error) for c in TRANSIENT_CODES):
                             raise RuntimeError(
                                 "Gemini側のサーバーが混雑しています（503）。試したモデルすべてで応答がありませんでした。"
