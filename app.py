@@ -15,6 +15,21 @@ import streamlit as st
 from google import genai
 from google.genai import types
 
+ALLOWED_AUDIO_EXTS = {
+    ".m4a", ".mp3", ".wav", ".mp4", ".ogg", ".webm", ".aac", ".flac",
+    ".opus", ".mpga", ".3ga", ".3gp", ".amr",
+}
+# Pythonが拡張子からMIMEタイプを判定できない形式の指定
+UPLOAD_MIME_OVERRIDES = {
+    ".3ga": "audio/3gpp",
+    ".3gp": "audio/3gpp",
+    ".amr": "audio/amr",
+    ".opus": "audio/ogg",
+    ".aac": "audio/aac",
+    ".flac": "audio/flac",
+    ".mpga": "audio/mpeg",
+}
+
 
 
 
@@ -452,14 +467,26 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
 
 
     if input_method == "📁 ファイルをアップロード":
+        # 拡張子の絞り込み(type=)を付けると、Androidのピッカーで録音ファイルが
+        # グレーアウトして選べなくなることがあるため、ここでは絞り込まず、選択後にチェックする
         uploaded_file = st.file_uploader(
-            "音声ファイルを選択（mp3 / m4a / wav / mp4 など）",
-            type=["mp3", "m4a", "wav", "mp4", "ogg", "webm"],
+            "音声ファイルを選択（m4a / mp3 / wav / mp4 / aac / ogg / flac など）",
+            type=None,
+            help="Androidは「ファイルを参照」→ 左上の≡ → 内部ストレージ →「Recordings」や「Voice Recorder」フォルダを開くと録音が見つかります。",
         )
         if uploaded_file is not None:
-            audio_bytes = uploaded_file.getvalue()
-            audio_name = uploaded_file.name
-            st.audio(audio_bytes)
+            ext = os.path.splitext(uploaded_file.name)[1].lower()
+            if ext not in ALLOWED_AUDIO_EXTS:
+                st.error(
+                    f"「{ext or '拡張子なし'}」形式は対応していません。"
+                    f"対応形式: {', '.join(sorted(e.lstrip('.') for e in ALLOWED_AUDIO_EXTS))}"
+                )
+            else:
+                audio_bytes = uploaded_file.getvalue()
+                audio_name = uploaded_file.name
+                st.audio(audio_bytes)
+                if ext in (".amr", ".3ga", ".3gp"):
+                    st.caption("⚠️ この形式はAI側で読み取れない場合があります。失敗したら録音形式をm4aに変更してください。")
     else:
         st.info("🎤 マイクボタンで録音開始／停止。初回はマイク許可が必要です。録音中は画面を閉じないでください。")
         if not hasattr(st, "audio_input"):
@@ -524,7 +551,14 @@ if app_mode == "🎙️ AI音声文字起こし＆議事録":
 
 
                     client = genai.Client(api_key=api_key)
-                    audio_file = client.files.upload(file=tmp_path)
+                    _ext = os.path.splitext(tmp_path)[1].lower()
+                    if _ext in UPLOAD_MIME_OVERRIDES:
+                        audio_file = client.files.upload(
+                            file=tmp_path,
+                            config=types.UploadFileConfig(mime_type=UPLOAD_MIME_OVERRIDES[_ext]),
+                        )
+                    else:
+                        audio_file = client.files.upload(file=tmp_path)
 
 
                     hint_block = ""
